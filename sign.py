@@ -956,8 +956,13 @@ class Signer:
             component_app_id = f"{self.opts.team_id}.{bundle_id}"
             wildcard_app_id = f"{self.opts.team_id}.*"
 
-            # if the prov file has wildcard app id, expand it, or it would be invalid
-            if prov_app_id == wildcard_app_id:
+            # Expand both unrestricted and scoped wildcard profiles in the signature.
+            if prov_app_id.endswith(".*"):
+                prefix = prov_app_id[:-1]
+                if not component_app_id.startswith(prefix) or len(component_app_id) == len(prefix):
+                    raise ValueError(
+                        f"Provisioning profile's app id '{prov_app_id}' does not permit component's app id '{component_app_id}'."
+                    )
                 entitlements[self.__get_application_identifier_key()] = component_app_id
             elif prov_app_id != component_app_id:
                 print(
