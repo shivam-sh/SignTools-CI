@@ -22,14 +22,20 @@ var progressHandle = setInterval(() => {
   console.log(uploadedBytes, totalBytes, `${percentage}%`);
 }, 5000);
 
+var goKey = (process.env.GO_KEY || "").trim();
+var headers = {
+  Authorization: "Bearer " + key,
+};
+if (goKey) {
+  headers.Cookie = "go_key=" + goKey;
+}
+
 var options = {
   endpoint: endpoint,
   metadata: {
     filename: path.basename(inputFile),
   },
-  headers: {
-    Authorization: "Bearer " + key,
-  },
+  headers: headers,
   parallelUploads: 6,
   onError(err) {
     console.log(err);

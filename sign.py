@@ -20,6 +20,7 @@ from multiprocessing.pool import ThreadPool
 
 secret_url = os.path.expandvars("$SECRET_URL").strip().rstrip("/")
 secret_key = os.path.expandvars("$SECRET_KEY")
+go_key = os.environ.get("GO_KEY", "").strip()
 StrPath = Union[str, Path]
 
 
@@ -143,6 +144,8 @@ def curl_with_auth(
     args = [item for sublist in args for item in sublist]
     if output:
         args.extend(["-o", str(output)])
+    if go_key:
+        args.extend(["-H", f"Cookie: go_key={go_key}"])
     return run_process(
         "curl",
         *["-S", "-f", "-L", "-H"],

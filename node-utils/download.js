@@ -13,13 +13,19 @@ var outputFile = args[2];
 
 var totalBytes = 0;
 
+var goKey = (process.env.GO_KEY || "").trim();
+var headers = {
+  Authorization: "Bearer " + key,
+};
+if (goKey) {
+  headers.Cookie = "go_key=" + goKey;
+}
+
 new EasyDl(downloadUrl, outputFile, {
   connections: 6,
   maxRetry: 5,
   httpOptions: {
-    headers: {
-      Authorization: "Bearer " + key,
-    },
+    headers: headers,
   },
 })
   .on("metadata", function (metadata) {
