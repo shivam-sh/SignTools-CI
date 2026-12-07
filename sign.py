@@ -40,9 +40,12 @@ def run_process(
     env: Optional[Mapping[str, str]] = None,
     cwd: Optional[str] = None,
     timeout: Optional[float] = None,
+    input: Optional[bytes] = None,
 ):
     try:
-        result = subprocess.run(cmd, capture_output=capture, check=check, env=env, cwd=cwd, timeout=timeout)
+        result = subprocess.run(
+            cmd, capture_output=capture, check=check, env=env, cwd=cwd, timeout=timeout, input=input
+        )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         raise (
             Exception(
@@ -151,27 +154,24 @@ def curl_with_auth(
     )
 
 
-def security_get_keychain_list():
-    return map(
-        lambda x: x.strip('"'),
-        decode_clean(run_process("security", "list-keychains", "-d", "user").stdout).split(),
-    )
+def security_get_keychain_list() -> List[str]:
+    out = decode_clean(run_process("security", "list-keychains", "-d", "user").stdout)
+    return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
 
 
 def security_remove_keychain(keychain: str):
-    keychains = security_get_keychain_list()
-    keychains = filter(lambda x: keychain not in x, keychains)
+    keychains = [k for k in security_get_keychain_list() if k != keychain]
     run_process("security", "list-keychains", "-d", "user", "-s", *keychains)
     run_process("security", "delete-keychain", keychain)
 
 
 def security_import(cert: Path, cert_pass: str, keychain: str) -> List[str]:
     password = "1234"
-    keychains = [*security_get_keychain_list(), keychain]
     run_process("security", "create-keychain", "-p", password, keychain)
     run_process("security", "unlock-keychain", "-p", password, keychain)
     run_process("security", "set-keychain-settings", keychain)
-    run_process("security", "list-keychains", "-d", "user", "-s", *keychains)
+    # codesign needs the keychain in the search list to reach the private key, even with --keychain
+    run_process("security", "list-keychains", "-d", "user", "-s", *security_get_keychain_list(), keychain)
     run_process("security", "import", str(cert), "-P", cert_pass, "-A", "-k", keychain)
     run_process(
         "security",
@@ -181,6 +181,14 @@ def security_import(cert: Path, cert_pass: str, keychain: str) -> List[str]:
     )
     identity: str = decode_clean(run_process("security", "find-identity", "-p", "appleID", "-v", keychain).stdout)
     return [line.strip('"') for line in re.findall('".*"', identity)]
+
+
+def security_check_expiry(common_name: str, keychain: str):
+    pem = run_process("security", "find-certificate", "-c", common_name, "-p", keychain).stdout
+    result = run_process("openssl", "x509", "-noout", "-enddate", "-checkend", "0", input=pem, check=False)
+    if result.returncode != 0:
+        end_date = decode_clean(result.stdout).splitlines()[0].removeprefix("notAfter=")
+        raise Exception(f"Code signing certificate '{common_name}' expired on {end_date}, aborting.")
 
 
 def extract_tar(archive: Path, dest_dir: Path):
@@ -282,8 +290,8 @@ def get_binary_map(dir: Path):
     return {file.name: file for file in safe_glob(dir, "**/*") if file_is_type(file, "Mach-O")}
 
 
-def codesign_async(identity: str, component: Path, entitlements: Optional[Path] = None):
-    cmd = ["codesign", "--continue", "-f", "--no-strict", "-s", identity]
+def codesign_async(identity: str, keychain: str, component: Path, entitlements: Optional[Path] = None):
+    cmd = ["codesign", "--continue", "-f", "--no-strict", "-s", identity, "--keychain", keychain]
     if entitlements:
         cmd.extend(["--entitlements", str(entitlements)])
     return run_process_async(*cmd, str(component))
@@ -301,7 +309,7 @@ def fastlane_auth(account_name: str, account_pass: str, team_id: str):
 
     auth_pipe = subprocess.Popen(
         # enable copy to clipboard so we're not interactively prompted
-        ["fastlane", "spaceauth", "--copy_to_clipboard"],
+        ["fastlane", "spaceauth", "--copy_to_clipboard", "true"],
         stdin=PIPE,
         stdout=PIPE,
         stderr=PIPE,
@@ -667,6 +675,7 @@ def inject_tweaks(ipa_dir: Path, tweaks_dir: Path):
 class SignOpts(NamedTuple):
     app_dir: Path
     common_name: str
+    keychain: str
     team_id: str
     account_name: str
     account_pass: str
@@ -733,6 +742,19 @@ class Signer:
     def __get_aps_environment_key(self):
         return "com.apple.developer.aps-environment" if self.is_mac_app else "aps-environment"
 
+    def __check_prov_platform(self, prov: Dict[Any, Any]):
+        if self.__get_application_identifier_key() in prov.get("Entitlements", {}):
+            return
+        app_platform = "a macOS" if self.is_mac_app else "an iOS"
+        prov_name = f" '{prov['Name']}'" if prov.get("Name") else ""
+        prov_platforms = (
+            ", ".join("macOS" if p == "OSX" else p for p in prov.get("Platform", [])) or "another platform"
+        )
+        raise Exception(
+            f"This is {app_platform} app, but the provisioning profile{prov_name} is for {prov_platforms}."
+            f" Sign it with {app_platform} provisioning profile instead."
+        )
+
     def __init__(self, opts: SignOpts):
         self.opts = opts
         main_app = get_main_app_path(opts.app_dir)
@@ -746,6 +768,9 @@ class Signer:
             raise Exception(
                 "Cannot use distribution certificate for macOS as the platform does not support adhoc provisioning profiles."
             )
+
+        if opts.prov_file:
+            self.__check_prov_platform(dump_prov(opts.prov_file))
 
         self.mappings: Dict[str, str] = {}
         self.removed_entitlements = set()
@@ -812,7 +837,7 @@ class Signer:
     def __sign_secondary(self, component: Path, tmpdir: Path):
         # entitlements of frameworks, etc. don't matter, so leave them (potentially) invalid
         print("Signing with original entitlements")
-        return codesign_async(self.opts.common_name, component)
+        return codesign_async(self.opts.common_name, self.opts.keychain, component)
 
     def __sign_primary(self, component: Path, tmpdir: Path, data: ComponentData):
         info = plist_load(data.info_plist)
@@ -891,7 +916,7 @@ class Signer:
             plist_dump(data.entitlements, f)
 
         print("Signing component...")
-        return codesign_async(self.opts.common_name, component, entitlements_plist)
+        return codesign_async(self.opts.common_name, self.opts.keychain, component, entitlements_plist)
 
     def __prepare_primary(
         self,
@@ -1197,6 +1222,7 @@ def run():
         common_name = common_names["Development"]
     else:
         raise Exception("Unrecognized code signing certificate, aborting.")
+    security_check_expiry(common_name, keychain_name)
 
     prov_profile = Path("prov.mobileprovision")
     account_name_file = Path("account_name.txt")
@@ -1224,6 +1250,7 @@ def run():
             SignOpts(
                 temp_dir,
                 common_name,
+                keychain_name,
                 team_id,
                 read_file(account_name_file) if account_name_file.is_file() else "",
                 read_file(account_pass_file) if account_pass_file.is_file() else "",
@@ -1268,7 +1295,7 @@ if __name__ == "__main__":
     if user_bundle_id.strip() == "":
         user_bundle_id = None
     team_id = read_file("team_id.txt")
-    keychain_name = "ios-signer-" + rand_str(8)
+    keychain_name = str(Path("ios-signer-" + rand_str(8) + ".keychain-db").resolve())
 
     print("Downloading app...")
     unsigned_ipa = Path("unsigned.ipa")
